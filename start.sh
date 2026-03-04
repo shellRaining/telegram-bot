@@ -38,4 +38,4 @@ trap cleanup EXIT INT TERM
 # 前台启动 bot
 echo "Starting Telegram bot..."
 cd "$SCRIPT_DIR"
-bun run index.ts
+bun run src/index.ts
