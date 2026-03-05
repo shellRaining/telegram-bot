@@ -37,12 +37,7 @@ export async function streamFromAgent(
   text: string
 ): Promise<AsyncIterable<string>> {
   let sessionId = await getOrCreateSession(userId);
-
-  // Subscribe to SSE event stream before sending the prompt,
-  // so we don't miss events that arrive immediately after the request.
   const { stream } = await client.event.subscribe();
-
-  // Send message asynchronously — returns immediately without waiting for completion.
   let promptResult = await client.session.promptAsync({
     sessionID: sessionId,
     parts: [{ type: "text", text }],
@@ -65,11 +60,20 @@ export async function streamFromAgent(
 
   const targetSessionId = sessionId;
 
+  const partTypes = new Map<string, string>();
+
   async function* generateChunks(): AsyncGenerator<string> {
     for await (const event of stream) {
-      if (event.type === "message.part.delta") {
-        const { sessionID, field, delta } = event.properties;
-        if (sessionID === targetSessionId && field === "text") {
+      if (event.type === "message.part.updated") {
+        const { part } = event.properties;
+        if (part.sessionID === targetSessionId) {
+          partTypes.set(part.id, part.type);
+        }
+      } else if (event.type === "message.part.delta") {
+        const { sessionID, partID, delta } = event.properties;
+        if (sessionID === targetSessionId) {
+          const partType = partTypes.get(partID);
+          if (partType === "reasoning") continue;
           yield delta;
         }
       } else if (event.type === "session.idle") {
