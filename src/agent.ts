@@ -1,11 +1,15 @@
-import { createOpencodeClient } from "@opencode-ai/sdk/v2";
+import {
+  createOpencodeClient,
+  Event,
+  EventMessagePartDelta,
+  EventMessagePartUpdated,
+} from "@opencode-ai/sdk/v2";
 
 const opencodeServerUrl =
   process.env.OPENCODE_SERVER_URL ?? "http://localhost:4096";
 
 export const client = createOpencodeClient({ baseUrl: opencodeServerUrl });
 
-// userId -> sessionId
 const userSessions = new Map<string, string>();
 
 async function getOrCreateSession(userId: string): Promise<string> {
@@ -18,7 +22,7 @@ async function getOrCreateSession(userId: string): Promise<string> {
 
   if (result.error) {
     throw new Error(
-      `Failed to create session: ${JSON.stringify(result.error)}`
+      `Failed to create session: ${JSON.stringify(result.error)}`,
     );
   }
 
@@ -28,23 +32,91 @@ async function getOrCreateSession(userId: string): Promise<string> {
   return sessionId;
 }
 
-/**
- * Send a message to the agent and return a streaming async iterable of text chunks.
- * Falls back to creating a new session if the current one has expired.
- */
+export interface StreamChunk {
+  type: "text" | "split";
+  content: string;
+}
+
+interface StreamContext {
+  partTypes: Map<string, string>;
+  toolStates: Map<string, string>;
+}
+
+function handlePartUpdated(
+  context: StreamContext,
+  event: EventMessagePartUpdated,
+): StreamChunk | null {
+  const { part } = event.properties;
+  const { partTypes, toolStates } = context;
+
+  partTypes.set(part.id, part.type);
+
+  if (part.type === "tool") {
+    const prevStatus = toolStates.get(part.id);
+    const newStatus = part.state?.status;
+
+    toolStates.set(part.id, newStatus);
+
+    if (prevStatus !== "running" && newStatus === "running") {
+      return { type: "split", content: "" };
+    }
+  }
+
+  return null;
+}
+
+function handlePartDelta(
+  context: StreamContext,
+  event: EventMessagePartDelta,
+): StreamChunk | null {
+  const { partID, delta } = event.properties;
+  const partType = context.partTypes.get(partID);
+
+  if (partType === "reasoning") return null;
+
+  if (partType === "text") {
+    return { type: "text", content: delta };
+  }
+
+  return null;
+}
+
+async function* processStream(
+  stream: AsyncIterable<Event>,
+): AsyncGenerator<StreamChunk> {
+  const context: StreamContext = {
+    partTypes: new Map<string, string>(),
+    toolStates: new Map<string, string>(),
+  };
+
+  for await (const event of stream) {
+    if (event.type === "message.part.updated") {
+      console.log("message.part.updated");
+      const chunk = handlePartUpdated(context, event);
+      if (chunk) yield chunk;
+    } else if (event.type === "message.part.delta") {
+      console.log("message.part.delta");
+      const chunk = handlePartDelta(context, event);
+      if (chunk) yield chunk;
+    } else if (event.type === "session.idle") {
+      break;
+    }
+  }
+}
+
 export async function streamFromAgent(
   userId: string,
-  text: string
-): Promise<AsyncIterable<string>> {
+  text: string,
+): Promise<AsyncIterable<StreamChunk>> {
   let sessionId = await getOrCreateSession(userId);
   const { stream } = await client.event.subscribe();
+
   let promptResult = await client.session.promptAsync({
     sessionID: sessionId,
     parts: [{ type: "text", text }],
   });
 
   if (promptResult.error) {
-    // Session may have expired — clear cache, create a new one and retry once.
     userSessions.delete(userId);
     sessionId = await getOrCreateSession(userId);
 
@@ -58,31 +130,5 @@ export async function streamFromAgent(
     }
   }
 
-  const targetSessionId = sessionId;
-
-  const partTypes = new Map<string, string>();
-
-  async function* generateChunks(): AsyncGenerator<string> {
-    for await (const event of stream) {
-      if (event.type === "message.part.updated") {
-        const { part } = event.properties;
-        if (part.sessionID === targetSessionId) {
-          partTypes.set(part.id, part.type);
-        }
-      } else if (event.type === "message.part.delta") {
-        const { sessionID, partID, delta } = event.properties;
-        if (sessionID === targetSessionId) {
-          const partType = partTypes.get(partID);
-          if (partType === "reasoning") continue;
-          yield delta;
-        }
-      } else if (event.type === "session.idle") {
-        if (event.properties.sessionID === targetSessionId) {
-          break;
-        }
-      }
-    }
-  }
-
-  return generateChunks();
+  return processStream(stream);
 }
